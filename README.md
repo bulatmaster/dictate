@@ -83,7 +83,7 @@ Ctrl+Alt+D ──> dictate ──┬─(1-е)─> pw-record ──> rec.wav
 ## Установка на новой машине
 
 ```bash
-git clone <адрес-репозитория> dictate
+git clone https://github.com/bulatmaster/dictate.git
 cd dictate
 ./install.sh
 ```
