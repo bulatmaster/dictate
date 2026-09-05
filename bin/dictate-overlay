@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""Floating Siri-style pill for the `dictate` script.
+
+Runs as an override-redirect XWayland window: it never takes keyboard focus, so
+the window underneath stays focused and the paste lands where the user is typing.
+Commands arrive as lines on a FIFO: recording | processing | done<TAB>text |
+error<TAB>text | hide | quit
+"""
+import cairo
+import math
+import os
+import random
+import sys
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import Gtk, Gdk, GLib, Pango, PangoCairo
+
+FIFO = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "dictate", "overlay.fifo")
+
+W, H = 340, 78
+PAD = 22
+BARS = 5
+BAR_W = 5
+BAR_GAP = 5
+BAR_MIN = 6
+BAR_MAX = 34
+RADIUS = H / 2
+BOTTOM_MARGIN_FRAC = 0.14
+
+STATES = {
+    "recording":  ((1.00, 1.00, 1.00), "Слушаю…",     "Ctrl+Alt+D — закончить", None),
+    "processing": ((0.94, 0.71, 0.16), "Распознаю…",  "секунду",                None),
+    "done":       ((0.29, 0.87, 0.50), "Готово",      "",                       2600),
+    "error":      ((0.97, 0.44, 0.44), "Не разобрал", "попробуйте ещё раз",     2600),
+}
+
+
+class Pill(Gtk.Window):
+    def __init__(self):
+        super().__init__(type=Gtk.WindowType.POPUP)
+        self.set_app_paintable(True)
+        self.set_accept_focus(False)
+        self.set_focus_on_map(False)
+        self.set_keep_above(True)
+        self.set_default_size(W, H)
+        self.set_size_request(W, H)
+
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual is not None:
+            self.set_visual(visual)
+
+        # click-through: an empty input region means events fall to the window below
+        self.connect("realize", self._on_realize)
+        self.connect("draw", self._on_draw)
+
+        self.state = "recording"
+        self.title = ""
+        self.sub = ""
+        self.color = (1, 1, 1)
+        self.levels = [BAR_MIN] * BARS
+        self.targets = [BAR_MIN] * BARS
+        self.phase = 0
+        self.alpha = 0.0
+        self.showing = False
+        self._hide_id = None
+
+        GLib.timeout_add(30, self._tick)
+
+    def _on_realize(self, _w):
+        win = self.get_window()
+        win.set_override_redirect(True)
+        # empty input region => clicks fall through to whatever is underneath
+        win.input_shape_combine_region(cairo.Region(cairo.RectangleInt(0, 0, 0, 0)), 0, 0)
+
+    def _place(self):
+        display = Gdk.Display.get_default()
+        mon = display.get_primary_monitor() or display.get_monitor(0)
+        g = mon.get_geometry()
+        self.move(int(g.x + (g.width - W) / 2),
+                  int(g.y + g.height - H - g.height * BOTTOM_MARGIN_FRAC))
+
+    # ---------- animation ----------
+    def _tick(self):
+        self.phase += 1
+        if self.state == "recording":
+            if self.phase % 4 == 0:
+                for i in range(BARS):
+                    centre = 1 - abs(i - (BARS - 1) / 2) / BARS
+                    self.targets[i] = BAR_MIN + (BAR_MAX - BAR_MIN) * centre * (0.3 + random.random() * 0.7)
+        elif self.state == "processing":
+            for i in range(BARS):
+                s = math.sin((self.phase * 0.12) + i * 0.9) * 0.5 + 0.5
+                self.targets[i] = BAR_MIN + (BAR_MAX - BAR_MIN) * 0.4 * s
+        else:
+            self.targets = [BAR_MIN] * BARS
+
+        for i in range(BARS):
+            self.levels[i] += (self.targets[i] - self.levels[i]) * 0.35
+
+        target_alpha = 1.0 if self.showing else 0.0
+        self.alpha += (target_alpha - self.alpha) * 0.22
+        if not self.showing and self.alpha < 0.02:
+            self.alpha = 0.0
+            if self.get_visible():
+                self.hide()
+            return True
+
+        if self.showing and not self.get_visible():
+            self._place()
+            self.show_all()
+        self.queue_draw()
+        return True
+
+    # ---------- painting ----------
+    def _on_draw(self, _w, cr):
+        cr.set_operator(1)  # SOURCE
+        cr.set_source_rgba(0, 0, 0, 0)
+        cr.paint()
+        cr.set_operator(2)  # OVER
+
+        a = max(0.0, min(1.0, self.alpha))
+        scale = 0.94 + 0.06 * a
+        cr.translate(W / 2, H / 2)
+        cr.scale(scale, scale)
+        cr.translate(-W / 2, -H / 2)
+
+        self._rounded(cr, 0, 0, W, H, RADIUS)
+        cr.set_source_rgba(0.09, 0.09, 0.11, 0.92 * a)
+        cr.fill_preserve()
+        cr.set_source_rgba(1, 1, 1, 0.12 * a)
+        cr.set_line_width(1.5)
+        cr.stroke()
+
+        # waveform
+        r, g, b = self.color
+        total_w = BARS * BAR_W + (BARS - 1) * BAR_GAP
+        x = PAD
+        for i in range(BARS):
+            h = self.levels[i]
+            y = (H - h) / 2
+            self._rounded(cr, x, y, BAR_W, h, BAR_W / 2)
+            cr.set_source_rgba(r, g, b, a)
+            cr.fill()
+            x += BAR_W + BAR_GAP
+
+        # text
+        tx = PAD + total_w + 16
+        layout = PangoCairo.create_layout(cr)
+        layout.set_font_description(Pango.FontDescription("Cantarell Bold 12"))
+        layout.set_text(self.title, -1)
+        _, ext = layout.get_pixel_extents()
+        title_h = ext.height
+        sub_h = 0
+        sub_layout = None
+        if self.sub:
+            sub_layout = PangoCairo.create_layout(cr)
+            sub_layout.set_font_description(Pango.FontDescription("Cantarell 10"))
+            sub_layout.set_width((W - tx - PAD) * Pango.SCALE)
+            sub_layout.set_ellipsize(Pango.EllipsizeMode.END)
+            sub_layout.set_text(self.sub, -1)
+            _, sext = sub_layout.get_pixel_extents()
+            sub_h = sext.height
+
+        block = title_h + (4 + sub_h if sub_layout else 0)
+        ty = (H - block) / 2
+        cr.set_source_rgba(1, 1, 1, a)
+        cr.move_to(tx, ty)
+        PangoCairo.show_layout(cr, layout)
+        if sub_layout:
+            cr.set_source_rgba(1, 1, 1, 0.55 * a)
+            cr.move_to(tx, ty + title_h + 4)
+            PangoCairo.show_layout(cr, sub_layout)
+        return False
+
+    @staticmethod
+    def _rounded(cr, x, y, w, h, r):
+        r = min(r, w / 2, h / 2)
+        cr.new_sub_path()
+        cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+        cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+        cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+        cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+        cr.close_path()
+
+    # ---------- control ----------
+    def set_state(self, state, text=""):
+        if self._hide_id:
+            GLib.source_remove(self._hide_id)
+            self._hide_id = None
+        if state == "hide":
+            self.showing = False
+            return
+        cfg = STATES.get(state)
+        if not cfg:
+            return
+        self.color, self.title, default_sub, hold = cfg
+        self.state = state
+        self.sub = text if text else default_sub
+        self.showing = True
+        if hold:
+            self._hide_id = GLib.timeout_add(hold, self._auto_hide)
+
+    def _auto_hide(self):
+        self._hide_id = None
+        self.showing = False
+        return False
+
+
+def main():
+    os.makedirs(os.path.dirname(FIFO), exist_ok=True)
+    if not os.path.exists(FIFO):
+        os.mkfifo(FIFO, 0o600)
+
+    pill = Pill()
+    # r+ keeps the FIFO open even when every writer closes, so we never hit EOF
+    fifo = open(os.open(FIFO, os.O_RDWR | os.O_NONBLOCK), "r", buffering=1)
+
+    def on_line(channel, cond):
+        try:
+            line = fifo.readline()
+        except Exception:
+            return True
+        if not line:
+            return True
+        for part in line.strip().split("\n"):
+            if not part:
+                continue
+            state, _, text = part.partition("\t")
+            if state == "quit":
+                Gtk.main_quit()
+                return False
+            pill.set_state(state, text)
+        return True
+
+    GLib.io_add_watch(GLib.IOChannel.unix_new(fifo.fileno()),
+                      GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN, on_line)
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

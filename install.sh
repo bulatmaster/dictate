@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# Установка диктовалки: скрипты, ydotoold, автозапуск оверлея, модель, горячая клавиша.
+set -euo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BIN="$HOME/.local/bin"
+MODEL_DIR="$HOME/.local/share/whisper-models"
+MODEL_FILE="ggml-small-q5_1.bin"
+MODEL_URL="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/$MODEL_FILE"
+KEYBIND="<Control><Alt>d"
+
+say() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
+
+# --- 1. системные зависимости -------------------------------------------------
+say "Проверяю зависимости"
+missing=()
+for c in whisper-cli ydotool ydotoold pw-record wl-copy wl-paste notify-send paplay python3; do
+  command -v "$c" >/dev/null 2>&1 || missing+=("$c")
+done
+python3 - <<'PY' 2>/dev/null || missing+=("python-gobject/python-cairo")
+import gi, cairo
+gi.require_version("Gtk", "3.0")
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import Gtk, PangoCairo
+PY
+if [ ${#missing[@]} -gt 0 ]; then
+  echo "Не хватает: ${missing[*]}"
+  echo
+  echo "Arch/Manjaro:"
+  echo "  sudo pacman -S whisper-cpp ydotool wl-clipboard pipewire-audio libnotify libpulse \\"
+  echo "                 python-gobject python-cairo gtk3 sound-theme-freedesktop"
+  echo "Debian/Ubuntu: ydotool wl-clipboard pipewire libnotify-bin pulseaudio-utils \\"
+  echo "                 python3-gi python3-gi-cairo gir1.2-gtk-3.0 sound-theme-freedesktop"
+  echo "  (whisper.cpp в репозиториях Debian/Ubuntu нет — собрать из исходников,"
+  echo "   бинарь whisper-cli положить в PATH)"
+  exit 1
+fi
+
+# --- 2. скрипты ---------------------------------------------------------------
+say "Ставлю скрипты в $BIN"
+mkdir -p "$BIN"
+install -m 755 "$REPO/bin/dictate"         "$BIN/dictate"
+install -m 755 "$REPO/bin/dictate-overlay" "$BIN/dictate-overlay"
+
+# --- 3. udev-правило на /dev/uinput (единственный шаг с sudo) ------------------
+if [ ! -e /etc/udev/rules.d/60-ydotool-uinput.rules ]; then
+  say "Ставлю udev-правило для /dev/uinput (нужен sudo)"
+  sudo install -m 644 "$REPO/udev/60-ydotool-uinput.rules" /etc/udev/rules.d/60-ydotool-uinput.rules
+  sudo udevadm control --reload
+  sudo udevadm trigger --subsystem-match=misc --name-match=uinput
+else
+  say "udev-правило уже стоит"
+fi
+
+# --- 4. демон ydotoold ---------------------------------------------------------
+say "Включаю ydotoold (user-сервис)"
+mkdir -p "$HOME/.config/systemd/user"
+install -m 644 "$REPO/systemd/ydotoold.service" "$HOME/.config/systemd/user/ydotoold.service"
+systemctl --user daemon-reload
+systemctl --user enable --now ydotoold.service
+
+# --- 5. автозапуск оверлея -----------------------------------------------------
+say "Прописываю автозапуск оверлея"
+mkdir -p "$HOME/.config/autostart"
+sed "s|__BIN__|$BIN|g" "$REPO/autostart/dictate-overlay.desktop" \
+  > "$HOME/.config/autostart/dictate-overlay.desktop"
+
+# --- 6. модель whisper ---------------------------------------------------------
+mkdir -p "$MODEL_DIR"
+if [ -s "$MODEL_DIR/$MODEL_FILE" ]; then
+  say "Модель уже на месте: $MODEL_DIR/$MODEL_FILE"
+else
+  say "Качаю модель (~190 МБ)"
+  curl -fL --progress-bar -o "$MODEL_DIR/$MODEL_FILE.part" "$MODEL_URL"
+  mv "$MODEL_DIR/$MODEL_FILE.part" "$MODEL_DIR/$MODEL_FILE"
+fi
+
+# --- 7. горячая клавиша GNOME --------------------------------------------------
+if command -v gsettings >/dev/null 2>&1 && \
+   gsettings list-schemas | grep -q '^org.gnome.settings-daemon.plugins.media-keys$'; then
+  say "Вешаю $KEYBIND на dictate"
+  ROOT=org.gnome.settings-daemon.plugins.media-keys
+  PATH_D=/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/dictate/
+  current=$(gsettings get $ROOT custom-keybindings)
+  # добавляем свой путь в список, не затирая чужие биндинги
+  if [[ "$current" != *"$PATH_D"* ]]; then
+    if [[ "$current" == "@as []" || "$current" == "[]" ]]; then
+      new="['$PATH_D']"
+    else
+      new="${current%]}, '$PATH_D']"
+    fi
+    gsettings set $ROOT custom-keybindings "$new"
+  fi
+  SCHEMA="$ROOT.custom-keybinding:$PATH_D"
+  gsettings set "$SCHEMA" name    'Dictate (voice input)'
+  gsettings set "$SCHEMA" command "$BIN/dictate"
+  gsettings set "$SCHEMA" binding "$KEYBIND"
+else
+  say "GNOME не найден — повесьте $BIN/dictate на Ctrl+Alt+D средствами своего DE"
+fi
+
+say "Готово. Оверлей стартует при следующем входе в сессию (или запустите вручную:"
+echo "  GDK_BACKEND=x11 setsid $BIN/dictate-overlay &"
+echo "Проверка: нажмите Ctrl+Alt+D, скажите фразу, нажмите ещё раз."

@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# Toggle dictation: record -> whisper.cpp -> clipboard -> auto-paste into focused window.
+# Feedback goes to the floating pill (dictate-overlay); notifications are the fallback.
+set -uo pipefail
+
+MODEL="${DICTATE_MODEL:-$HOME/.local/share/whisper-models/ggml-small-q5_1.bin}"
+LANGS="${DICTATE_LANGS:-ru en}"          # languages allowed by auto-detection
+FALLBACK="${DICTATE_FALLBACK:-ru}"       # used when detection lands outside LANGS
+THREADS="${DICTATE_THREADS:-$(nproc)}"
+MAX_SECONDS="${DICTATE_MAX_SECONDS:-300}"
+PASTE_KEYS="${DICTATE_PASTE_KEYS:-29:1 42:1 47:1 47:0 42:0 29:0}"  # Ctrl+Shift+V
+OVERLAY_BIN="${DICTATE_OVERLAY_BIN:-$HOME/.local/bin/dictate-overlay}"
+export YDOTOOL_SOCKET="${YDOTOOL_SOCKET:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/.ydotool_socket}"
+
+RUNDIR="${XDG_RUNTIME_DIR:-/tmp}/dictate"
+PIDFILE="$RUNDIR/rec.pid"
+WAV="$RUNDIR/rec.wav"
+ERR="$RUNDIR/whisper.err"
+FIFO="$RUNDIR/overlay.fifo"
+mkdir -p "$RUNDIR"
+
+SND=/usr/share/sounds/freedesktop/stereo
+beep() { [ "${DICTATE_SOUND:-1}" = 1 ] && paplay "$SND/$1.oga" >/dev/null 2>&1 & }
+
+overlay_up() { pgrep -f "$OVERLAY_BIN" >/dev/null 2>&1; }
+
+ensure_overlay() {
+  [ "${DICTATE_OVERLAY:-1}" = 1 ] || return 1
+  [ -x "$OVERLAY_BIN" ] || return 1
+  overlay_up && return 0
+  # XWayland override-redirect: always on top, never takes keyboard focus
+  GDK_BACKEND=x11 setsid "$OVERLAY_BIN" >/dev/null 2>&1 &
+  for _ in $(seq 1 40); do overlay_up && { sleep 0.4; return 0; }; sleep 0.1; done
+  return 1
+}
+
+# ui STATE [TEXT] — pill if available, notification otherwise.
+ui() {
+  local state="$1" text="${2:-}"
+  if ensure_overlay && [ -p "$FIFO" ]; then
+    # timeout guards against a dead reader leaving us blocked on open()
+    if printf '%s\t%s\n' "$state" "$text" | timeout 0.5 tee "$FIFO" >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  case "$state" in
+    recording)  notify-send -a Dictate -u normal -t 3000 "🎙 Запись идёт" "Ctrl+Alt+D — остановить" ;;
+    processing) notify-send -a Dictate -u normal -t 2000 "⏳ Распознаю…" "" ;;
+    done)       notify-send -a Dictate -u normal -t 4000 "✅ Вставлено" "$text" ;;
+    error)      notify-send -a Dictate -u critical -t 4000 "Не разобрал" "$text" ;;
+  esac
+}
+
+start_recording() {
+  rm -f "$WAV"
+  setsid timeout "$MAX_SECONDS" pw-record --rate 16000 --channels 1 --format s16 "$WAV" \
+    >/dev/null 2>&1 &
+  echo $! > "$PIDFILE"
+  beep message-new-instant
+  ui recording
+}
+
+transcribe() { # $1 = language
+  whisper-cli -m "$MODEL" -f "$WAV" -l "$1" -t "$THREADS" -nt 2>"$ERR" \
+    | tr '\n' ' ' \
+    | sed -E 's/\[[^]]*\]//g; s/\([^)]*\)//g; s/[[:space:]]+/ /g; s/^ //; s/ $//'
+}
+
+is_hallucination() {
+  local t; t=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+  case "$t" in
+    *"субтитры"*|*"редактор субтитров"*|*"dimatorzok"*|*"корректор"*\
+    |*"продолжение следует"*|*"thanks for watching"*|*"thank you for watching"*\
+    |*"subscribe"*|*"подписывайтесь"*) return 0 ;;
+  esac
+  [ "${#t}" -le 1 ] && return 0
+  return 1
+}
+
+fail() { beep dialog-error; ui error "$1"; exit 0; }
+
+stop_and_transcribe() {
+  # Flip the pill first: the user pressed the key, the UI must react now, not
+  # after pw-record has been signalled and the WAV header flushed.
+  ui processing
+  local pid; pid=$(cat "$PIDFILE" 2>/dev/null); rm -f "$PIDFILE"
+  [ -n "${pid:-}" ] && kill -INT "$pid" 2>/dev/null
+  for _ in $(seq 1 40); do kill -0 "$pid" 2>/dev/null || break; sleep 0.05; done
+  kill -KILL "$pid" 2>/dev/null; sleep 0.2
+
+  [ -s "$WAV" ] && [ "$(stat -c%s "$WAV")" -ge 16000 ] || fail "слишком короткая запись"
+
+  local text lang
+  text=$(transcribe auto)
+  lang=$(grep -oP 'auto-detected language: \K[a-z]{2}' "$ERR" | tail -1)
+  if [ -n "$lang" ] && ! grep -qw "$lang" <<<"$LANGS"; then
+    text=$(transcribe "$FALLBACK")
+  fi
+
+  { [ -n "$text" ] && ! is_hallucination "$text"; } || fail "попробуйте ещё раз"
+
+  local old; old=$(wl-paste -n 2>/dev/null)
+  printf '%s' "$text" | wl-copy
+  sleep 0.15
+  # shellcheck disable=SC2086
+  if ydotool key $PASTE_KEYS 2>/dev/null; then
+    beep complete; ui done "$text"
+    sleep 0.6
+    [ -n "$old" ] && printf '%s' "$old" | wl-copy
+  else
+    beep complete; ui done "в буфере: $text"
+  fi
+}
+
+if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null; then
+  stop_and_transcribe
+else
+  start_recording
+fi

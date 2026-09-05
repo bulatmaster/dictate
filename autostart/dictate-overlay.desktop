@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Dictate Overlay
+Comment=Floating pill indicator for voice dictation
+Exec=env GDK_BACKEND=x11 __BIN__/dictate-overlay
+X-GNOME-Autostart-enabled=true
+NoDisplay=true
