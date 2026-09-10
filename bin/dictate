@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Toggle dictation: record -> whisper.cpp -> clipboard -> auto-paste into focused window.
 # Feedback goes to the floating pill (dictate-overlay); notifications are the fallback.
+#
+#   dictate          toggle: start recording / stop, transcribe and paste
+#   dictate paste    paste the text read from stdin (used by dictate-history)
+#   dictate copy     put the text from stdin into the clipboard, no paste
 set -uo pipefail
 
 MODEL="${DICTATE_MODEL:-$HOME/.local/share/whisper-models/ggml-small-q5_1.bin}"
@@ -8,16 +12,23 @@ LANGS="${DICTATE_LANGS:-ru en}"          # languages allowed by auto-detection
 FALLBACK="${DICTATE_FALLBACK:-ru}"       # used when detection lands outside LANGS
 THREADS="${DICTATE_THREADS:-$(nproc)}"
 MAX_SECONDS="${DICTATE_MAX_SECONDS:-300}"
-PASTE_KEYS="${DICTATE_PASTE_KEYS:-29:1 42:1 47:1 47:0 42:0 29:0}"  # Ctrl+Shift+V
+PASTE_KEYS="${DICTATE_PASTE_KEYS:-42:1 110:1 110:0 42:0}"  # Shift+Insert
 OVERLAY_BIN="${DICTATE_OVERLAY_BIN:-$HOME/.local/bin/dictate-overlay}"
+HISTORY_MAX="${DICTATE_HISTORY_MAX:-100}"   # dictations kept for dictate-history
 export YDOTOOL_SOCKET="${YDOTOOL_SOCKET:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/.ydotool_socket}"
 
 RUNDIR="${XDG_RUNTIME_DIR:-/tmp}/dictate"
 PIDFILE="$RUNDIR/rec.pid"
 WAV="$RUNDIR/rec.wav"
 ERR="$RUNDIR/whisper.err"
+LAST="$RUNDIR/last.txt"
 FIFO="$RUNDIR/overlay.fifo"
 mkdir -p "$RUNDIR"
+
+# Persistent log of everything dictated, newest last: "<epoch>\t<text>" per line.
+# dictate-history shows it; it survives reboots unlike $RUNDIR.
+HISTORY_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/dictate"
+HISTORY="$HISTORY_DIR/history.tsv"
 
 SND=/usr/share/sounds/freedesktop/stereo
 beep() { [ "${DICTATE_SOUND:-1}" = 1 ] && paplay "$SND/$1.oga" >/dev/null 2>&1 & }
@@ -79,6 +90,43 @@ is_hallucination() {
 
 fail() { beep dialog-error; ui error "$1"; exit 0; }
 
+# history_add TEXT — append to the log, dropping an older copy of the same text.
+# TEXT never contains a tab or newline: transcribe() squashes all whitespace.
+history_add() {
+  mkdir -p "$HISTORY_DIR"
+  {
+    [ -f "$HISTORY" ] && T="$1" awk -F'\t' '$2 != ENVIRON["T"]' "$HISTORY"
+    printf '%s\t%s\n' "$(date +%s)" "$1"
+  } | tail -n "$HISTORY_MAX" > "$HISTORY.tmp" && mv "$HISTORY.tmp" "$HISTORY"
+}
+
+# copy_text TEXT — put TEXT into both selections (see paste_text for why both).
+copy_text() {
+  printf '%s' "$1" | wl-copy
+  printf '%s' "$1" | wl-copy --primary
+}
+
+# paste_text TEXT — copy, emulate the paste key in the focused window, then
+# restore whatever the user had in the clipboard before.
+paste_text() {
+  local text="$1" old old_primary
+  # Shift+Insert pastes CLIPBOARD in GTK apps and browsers, but PRIMARY in
+  # terminals (VTE, kitty, foot, alacritty) — so the text goes into both.
+  old=$(wl-paste -n 2>/dev/null)
+  old_primary=$(wl-paste -n -p 2>/dev/null)
+  copy_text "$text"
+  sleep 0.2   # give both wl-copy servers time to advertise their selection
+  # shellcheck disable=SC2086
+  if ydotool key $PASTE_KEYS 2>/dev/null; then
+    beep complete; ui done "$text"
+    sleep 0.6
+    [ -n "$old" ] && printf '%s' "$old" | wl-copy
+    [ -n "$old_primary" ] && printf '%s' "$old_primary" | wl-copy --primary
+  else
+    beep complete; ui done "в буфере: $text"
+  fi
+}
+
 stop_and_transcribe() {
   # Flip the pill first: the user pressed the key, the UI must react now, not
   # after pw-record has been signalled and the WAV header flushed.
@@ -99,21 +147,34 @@ stop_and_transcribe() {
 
   { [ -n "$text" ] && ! is_hallucination "$text"; } || fail "попробуйте ещё раз"
 
-  local old; old=$(wl-paste -n 2>/dev/null)
-  printf '%s' "$text" | wl-copy
-  sleep 0.15
-  # shellcheck disable=SC2086
-  if ydotool key $PASTE_KEYS 2>/dev/null; then
-    beep complete; ui done "$text"
-    sleep 0.6
-    [ -n "$old" ] && printf '%s' "$old" | wl-copy
-  else
-    beep complete; ui done "в буфере: $text"
-  fi
+  # Keep a copy on disk before pasting: the clipboard is restored a moment
+  # after the paste, so a paste that landed in the wrong window (or silently
+  # failed) would otherwise lose the text. Ctrl+Alt+V (dictate-history) brings
+  # it back.
+  printf '%s' "$text" > "$LAST"
+  history_add "$text"
+
+  paste_text "$text"
 }
 
-if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null; then
-  stop_and_transcribe
-else
-  start_recording
-fi
+case "${1:-}" in
+  "")
+    if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null; then
+      stop_and_transcribe
+    else
+      start_recording
+    fi ;;
+  paste|copy)
+    text=$(cat)
+    [ -n "$text" ] || { echo "dictate $1: empty text on stdin" >&2; exit 1; }
+    if [ "$1" = paste ]; then
+      paste_text "$text"
+    else
+      copy_text "$text"; beep complete; ui done "в буфере: $text"
+    fi ;;
+  *)
+    echo "usage: dictate            # toggle recording" >&2
+    echo "       dictate paste      # paste text from stdin into the focused window" >&2
+    echo "       dictate copy       # copy text from stdin to the clipboard" >&2
+    exit 2 ;;
+esac

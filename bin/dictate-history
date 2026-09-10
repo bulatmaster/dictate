@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""Picker for recently dictated texts (the Ctrl+Alt+V half of `dictate`).
+
+Shows the history log written by `dictate` newest-first; Enter (or a click)
+hides the window and runs `dictate paste`, which types the text into whatever
+window had focus before the picker appeared. Ctrl+Enter only copies.
+
+Unlike the overlay this is a normal focusable toplevel: it has to receive the
+keyboard. The paste is deferred until after the window is unmapped so the
+compositor has given focus back to the previous window.
+"""
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+# XWayland: mutter honours the DIALOG hint and centres the window regardless
+# of the center-new-windows setting; keyboard focus works as for any X11 toplevel.
+os.environ.setdefault("GDK_BACKEND", "x11")
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk, GLib, Pango
+
+DATA_HOME = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+HISTORY = os.path.join(DATA_HOME, "dictate", "history.tsv")
+HERE = os.path.dirname(os.path.abspath(__file__))
+DICTATE = os.environ.get("DICTATE_BIN") or (
+    os.path.join(HERE, "dictate") if os.access(os.path.join(HERE, "dictate"), os.X_OK)
+    else shutil.which("dictate") or os.path.expanduser("~/.local/bin/dictate"))
+DEBUG = os.environ.get("DICTATE_HISTORY_DEBUG") == "1"
+
+W, H = 560, 420
+UNMAP_DELAY_MS = 200   # let the compositor refocus the previous window first
+
+MONTHS = ["янв", "фев", "мар", "апр", "мая", "июн",
+          "июл", "авг", "сен", "окт", "ноя", "дек"]
+
+CSS = b"""
+window.picker { background-color: transparent; }
+.card {
+  background-color: #17171c;
+  border-radius: 14px;
+  border: 1px solid rgba(255,255,255,0.14);
+  color: #ffffff;
+}
+.search {
+  background: rgba(255,255,255,0.08);
+  border: 1px solid transparent;
+  border-radius: 9px;
+  color: #ffffff;
+  caret-color: #ffffff;
+  padding: 8px 12px;
+  font-size: 14px;
+  box-shadow: none;
+}
+.search:focus { border-color: rgba(255,255,255,0.25); }
+scrolledwindow, viewport, list { background: transparent; }
+row { padding: 8px 12px; border-radius: 10px; }
+row:hover { background: rgba(255,255,255,0.06); }
+row:selected, row:selected:hover { background: rgba(255,255,255,0.16); }
+.text { color: #ffffff; font-size: 13px; }
+.time { color: rgba(255,255,255,0.45); font-size: 11px; }
+.hint { color: rgba(255,255,255,0.40); font-size: 11px; }
+.empty { color: rgba(255,255,255,0.55); font-size: 13px; }
+"""
+
+
+def log(msg):
+    if DEBUG:
+        print(f"[dictate-history] {msg}", file=sys.stderr, flush=True)
+
+
+def load_history():
+    """[(epoch, text)] newest first; malformed lines are skipped."""
+    try:
+        with open(HISTORY, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        return []
+    out = []
+    for line in lines:
+        ts, _, text = line.partition("\t")
+        text = text.strip()
+        if not text:
+            continue
+        try:
+            out.append((int(ts), text))
+        except ValueError:
+            out.append((0, text))
+    out.reverse()
+    return out
+
+
+def fmt_time(ts):
+    if not ts:
+        return ""
+    t = time.localtime(ts)
+    now = time.localtime()
+    hm = time.strftime("%H:%M", t)
+    day = (t.tm_year, t.tm_yday)
+    today = (now.tm_year, now.tm_yday)
+    if day == today:
+        return f"сегодня {hm}"
+    if day == (now.tm_year, now.tm_yday - 1):
+        return f"вчера {hm}"
+    return f"{t.tm_mday} {MONTHS[t.tm_mon - 1]} {hm}"
+
+
+class Row(Gtk.ListBoxRow):
+    def __init__(self, ts, text):
+        super().__init__()
+        self.text = text
+        self.needle = text.lower()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        label = Gtk.Label(label=text, xalign=0)
+        label.set_line_wrap(True)
+        label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        label.set_lines(2)
+        label.set_ellipsize(Pango.EllipsizeMode.END)
+        label.set_max_width_chars(60)   # never let a long entry widen the window
+        label.get_style_context().add_class("text")
+        box.pack_start(label, False, False, 0)
+        when = Gtk.Label(label=fmt_time(ts), xalign=0)
+        when.get_style_context().add_class("time")
+        box.pack_start(when, False, False, 0)
+        self.add(box)
+
+
+class Picker(Gtk.Window):
+    def __init__(self, entries):
+        super().__init__(title="Диктовалка — история")
+        self.chosen = None
+        self.copy_only = False
+
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.set_type_hint(Gdk.WindowTypeHint.DIALOG)
+        self.set_keep_above(True)
+        self.set_skip_taskbar_hint(True)
+        self.set_default_size(W, H)
+        self.set_size_request(W, H)
+        self.get_style_context().add_class("picker")
+        visual = self.get_screen().get_rgba_visual()
+        if visual is not None:
+            self.set_visual(visual)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        card.get_style_context().add_class("card")
+        card.set_border_width(12)
+        self.add(card)
+
+        self.search = Gtk.Entry()
+        self.search.set_placeholder_text("Поиск по надиктованному…")
+        self.search.get_style_context().add_class("search")
+        self.search.connect("changed", self._on_search)
+        self.search.connect("activate", lambda _e: self._choose())
+        card.pack_start(self.search, False, False, 0)
+
+        self.list = Gtk.ListBox()
+        self.list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.list.set_activate_on_single_click(True)
+        self.list.set_filter_func(self._filter)
+        self.list.connect("row-activated", self._on_row_activated)
+        for ts, text in entries:
+            self.list.add(Row(ts, text))
+
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroller.add(self.list)
+        card.pack_start(scroller, True, True, 0)
+
+        if not entries:
+            empty = Gtk.Label(label="Пока пусто — надиктуйте что-нибудь по Ctrl+Alt+D")
+            empty.get_style_context().add_class("empty")
+            self.list.set_placeholder(empty)
+            empty.show()
+
+        hint = Gtk.Label(label="Enter — вставить   ·   Ctrl+Enter — только скопировать   ·   Esc — закрыть")
+        hint.get_style_context().add_class("hint")
+        card.pack_start(hint, False, False, 0)
+
+        self.connect("key-press-event", self._on_key)
+        self.connect("delete-event", lambda *_a: Gtk.main_quit())
+        self.connect("focus-out-event", self._on_focus_out)
+        self.connect("notify::is-active", lambda w, _p: log(f"is-active={w.is_active()}"))
+
+        self._select_first()
+
+    # ---------- list helpers ----------
+    def _visible_rows(self):
+        return [r for r in self.list.get_children() if r.get_child_visible()]
+
+    def _select_first(self):
+        rows = self._visible_rows()
+        self.list.select_row(rows[0] if rows else None)
+
+    def _move(self, step):
+        rows = self._visible_rows()
+        if not rows:
+            return
+        cur = self.list.get_selected_row()
+        idx = rows.index(cur) if cur in rows else -1
+        idx = max(0, min(len(rows) - 1, idx + step)) if idx >= 0 else 0
+        row = rows[idx]
+        self.list.select_row(row)
+        row.grab_focus()          # scrolls the row into view
+        self.search.grab_focus_without_selecting()
+
+    def _filter(self, row):
+        return self.search.get_text().lower().strip() in row.needle
+
+    def _on_search(self, _entry):
+        self.list.invalidate_filter()
+        self._select_first()
+
+    # ---------- events ----------
+    def _on_key(self, _w, event):
+        key = event.keyval
+        ctrl = event.state & Gdk.ModifierType.CONTROL_MASK
+        if key == Gdk.KEY_Escape:
+            Gtk.main_quit()
+            return True
+        if key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            self._choose(copy_only=bool(ctrl))
+            return True
+        if key == Gdk.KEY_Down or (ctrl and key in (Gdk.KEY_n, Gdk.KEY_j)):
+            self._move(+1)
+            return True
+        if key == Gdk.KEY_Up or (ctrl and key in (Gdk.KEY_p, Gdk.KEY_k)):
+            self._move(-1)
+            return True
+        if key == Gdk.KEY_Page_Down:
+            self._move(+8)
+            return True
+        if key == Gdk.KEY_Page_Up:
+            self._move(-8)
+            return True
+        return False
+
+    def _on_row_activated(self, _list, row):
+        self.list.select_row(row)
+        self._choose()
+
+    def _on_focus_out(self, *_a):
+        # The user clicked elsewhere: behave like a menu and go away.
+        log("focus-out")
+        if self.chosen is None:
+            GLib.idle_add(Gtk.main_quit)
+        return False
+
+    def _choose(self, copy_only=False):
+        row = self.list.get_selected_row()
+        if row is None:
+            return
+        self.chosen = row.text
+        self.copy_only = copy_only
+        self.hide()
+        # Quit only after the unmap has reached the compositor, so that focus
+        # is back on the previous window by the time `dictate paste` types.
+        GLib.timeout_add(UNMAP_DELAY_MS, Gtk.main_quit)
+
+
+def main():
+    entries = load_history()
+    log(f"{len(entries)} entries from {HISTORY}")
+
+    provider = Gtk.CssProvider()
+    provider.load_from_data(CSS)
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    win = Picker(entries)
+    win.show_all()
+    win.search.grab_focus()
+    win.present()
+    if DEBUG and os.environ.get("DICTATE_HISTORY_AUTOQUIT"):
+        GLib.timeout_add(int(os.environ["DICTATE_HISTORY_AUTOQUIT"]), Gtk.main_quit)
+        GLib.timeout_add(500, lambda: log(f"size={win.get_size()}") or False)
+    Gtk.main()
+
+    if win.chosen is None:
+        return 0
+    log(f"{'copy' if win.copy_only else 'paste'}: {win.chosen[:60]!r} via {DICTATE}")
+    cmd = [DICTATE, "copy" if win.copy_only else "paste"]
+    try:
+        return subprocess.run(cmd, input=win.chosen.encode("utf-8")).returncode
+    except OSError as e:
+        print(f"dictate-history: cannot run {cmd[0]}: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

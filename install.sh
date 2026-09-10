@@ -7,7 +7,8 @@ BIN="$HOME/.local/bin"
 MODEL_DIR="$HOME/.local/share/whisper-models"
 MODEL_FILE="ggml-small-q5_1.bin"
 MODEL_URL="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/$MODEL_FILE"
-KEYBIND="<Control><Alt>d"
+KEYBIND="<Control><Alt>d"          # диктовка
+HISTORY_KEYBIND="<Control><Alt>v"  # окно с последними надиктованными текстами
 
 say() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 
@@ -41,6 +42,7 @@ say "Ставлю скрипты в $BIN"
 mkdir -p "$BIN"
 install -m 755 "$REPO/bin/dictate"         "$BIN/dictate"
 install -m 755 "$REPO/bin/dictate-overlay" "$BIN/dictate-overlay"
+install -m 755 "$REPO/bin/dictate-history" "$BIN/dictate-history"
 
 # --- 3. udev-правило на /dev/uinput (единственный шаг с sudo) ------------------
 if [ ! -e /etc/udev/rules.d/60-ydotool-uinput.rules ]; then
@@ -75,30 +77,37 @@ else
   mv "$MODEL_DIR/$MODEL_FILE.part" "$MODEL_DIR/$MODEL_FILE"
 fi
 
-# --- 7. горячая клавиша GNOME --------------------------------------------------
+# --- 7. горячие клавиши GNOME ---------------------------------------------------
+# bind_key ID NAME COMMAND BINDING — custom-keybinding в gsettings; путь
+# добавляется в список, не затирая чужие биндинги, повторный запуск безопасен.
+bind_key() {
+  local id="$1" name="$2" cmd="$3" key="$4"
+  local root=org.gnome.settings-daemon.plugins.media-keys
+  local path="/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/$id/"
+  local current; current=$(gsettings get $root custom-keybindings)
+  if [[ "$current" != *"$path"* ]]; then
+    if [[ "$current" == "@as []" || "$current" == "[]" ]]; then
+      current="['$path']"
+    else
+      current="${current%]}, '$path']"
+    fi
+    gsettings set $root custom-keybindings "$current"
+  fi
+  gsettings set "$root.custom-keybinding:$path" name    "$name"
+  gsettings set "$root.custom-keybinding:$path" command "$cmd"
+  gsettings set "$root.custom-keybinding:$path" binding "$key"
+}
+
 if command -v gsettings >/dev/null 2>&1 && \
    gsettings list-schemas | grep -q '^org.gnome.settings-daemon.plugins.media-keys$'; then
-  say "Вешаю $KEYBIND на dictate"
-  ROOT=org.gnome.settings-daemon.plugins.media-keys
-  PATH_D=/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/dictate/
-  current=$(gsettings get $ROOT custom-keybindings)
-  # добавляем свой путь в список, не затирая чужие биндинги
-  if [[ "$current" != *"$PATH_D"* ]]; then
-    if [[ "$current" == "@as []" || "$current" == "[]" ]]; then
-      new="['$PATH_D']"
-    else
-      new="${current%]}, '$PATH_D']"
-    fi
-    gsettings set $ROOT custom-keybindings "$new"
-  fi
-  SCHEMA="$ROOT.custom-keybinding:$PATH_D"
-  gsettings set "$SCHEMA" name    'Dictate (voice input)'
-  gsettings set "$SCHEMA" command "$BIN/dictate"
-  gsettings set "$SCHEMA" binding "$KEYBIND"
+  say "Вешаю $KEYBIND на dictate, $HISTORY_KEYBIND на dictate-history"
+  bind_key dictate         'Dictate (voice input)' "$BIN/dictate"         "$KEYBIND"
+  bind_key dictate-history 'Dictate (history)'     "$BIN/dictate-history" "$HISTORY_KEYBIND"
 else
-  say "GNOME не найден — повесьте $BIN/dictate на Ctrl+Alt+D средствами своего DE"
+  say "GNOME не найден — повесьте $BIN/dictate на $KEYBIND и $BIN/dictate-history на $HISTORY_KEYBIND средствами своего DE"
 fi
 
 say "Готово. Оверлей стартует при следующем входе в сессию (или запустите вручную:"
 echo "  GDK_BACKEND=x11 setsid $BIN/dictate-overlay &"
 echo "Проверка: нажмите Ctrl+Alt+D, скажите фразу, нажмите ещё раз."
+echo "Ctrl+Alt+V — окно с последними надиктованными текстами (Enter — вставить ещё раз)."
