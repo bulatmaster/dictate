@@ -15,7 +15,7 @@ say() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 # --- 1. системные зависимости -------------------------------------------------
 say "Проверяю зависимости"
 missing=()
-for c in whisper-cli ydotool ydotoold pw-record wl-copy wl-paste notify-send paplay python3; do
+for c in curl whisper-cli ydotool ydotoold pw-record wl-copy wl-paste notify-send paplay python3; do
   command -v "$c" >/dev/null 2>&1 || missing+=("$c")
 done
 python3 - <<'PY' 2>/dev/null || missing+=("python-gobject/python-cairo")
@@ -75,6 +75,22 @@ else
   say "Качаю модель (~190 МБ)"
   curl -fL --progress-bar -o "$MODEL_DIR/$MODEL_FILE.part" "$MODEL_URL"
   mv "$MODEL_DIR/$MODEL_FILE.part" "$MODEL_DIR/$MODEL_FILE"
+fi
+
+# --- 6b. ключ Groq (облачное распознавание) ----------------------------------
+# Ключ живёт в rbw; dictate читает его копию из файла, чтобы не дёргать pinentry
+# посреди диктовки. Без ключа диктовка просто работает локально.
+GROQ_KEY_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/dictate/groq.key"
+if [ -s "$GROQ_KEY_FILE" ]; then
+  say "Ключ Groq уже на месте: $GROQ_KEY_FILE"
+elif command -v rbw >/dev/null 2>&1 && key=$(rbw get groq-api-key 2>/dev/null) && [ -n "$key" ]; then
+  say "Беру ключ Groq из rbw в $GROQ_KEY_FILE"
+  mkdir -p "$(dirname "$GROQ_KEY_FILE")"
+  (umask 077; printf '%s\n' "$key" > "$GROQ_KEY_FILE")
+else
+  say "Ключа Groq нет — распознавание будет только локальным"
+  echo "  Чтобы включить облако: ключ с console.groq.com положить в rbw как groq-api-key"
+  echo "  (или в $GROQ_KEY_FILE, chmod 600) и перезапустить install.sh"
 fi
 
 # --- 7. горячие клавиши GNOME ---------------------------------------------------
