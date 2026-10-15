@@ -8,8 +8,12 @@
 set -uo pipefail
 
 MODEL="${DICTATE_MODEL:-$HOME/.local/share/whisper-models/ggml-small-q5_1.bin}"
+# A fixed language halves the time: auto-detection costs a whole extra encoder
+# pass (~5 s on this laptop). DICTATE_LANG=auto brings detection back.
+LANG_FIXED="${DICTATE_LANG:-ru}"
 LANGS="${DICTATE_LANGS:-ru en}"          # languages allowed by auto-detection
 FALLBACK="${DICTATE_FALLBACK:-ru}"       # used when detection lands outside LANGS
+BEAM="${DICTATE_BEAM:-1}"                # 1 = greedy; whisper's default 5 is ~1.5 s slower
 THREADS="${DICTATE_THREADS:-$(nproc)}"
 MAX_SECONDS="${DICTATE_MAX_SECONDS:-300}"
 PASTE_KEYS="${DICTATE_PASTE_KEYS:-42:1 110:1 110:0 42:0}"  # Shift+Insert
@@ -72,7 +76,7 @@ start_recording() {
 }
 
 transcribe() { # $1 = language
-  whisper-cli -m "$MODEL" -f "$WAV" -l "$1" -t "$THREADS" -nt 2>"$ERR" \
+  whisper-cli -m "$MODEL" -f "$WAV" -l "$1" -t "$THREADS" -bs "$BEAM" -bo "$BEAM" -nt 2>"$ERR" \
     | tr '\n' ' ' \
     | sed -E 's/\[[^]]*\]//g; s/\([^)]*\)//g; s/[[:space:]]+/ /g; s/^ //; s/ $//'
 }
@@ -139,10 +143,12 @@ stop_and_transcribe() {
   [ -s "$WAV" ] && [ "$(stat -c%s "$WAV")" -ge 16000 ] || fail "слишком короткая запись"
 
   local text lang
-  text=$(transcribe auto)
-  lang=$(grep -oP 'auto-detected language: \K[a-z]{2}' "$ERR" | tail -1)
-  if [ -n "$lang" ] && ! grep -qw "$lang" <<<"$LANGS"; then
-    text=$(transcribe "$FALLBACK")
+  text=$(transcribe "$LANG_FIXED")
+  if [ "$LANG_FIXED" = auto ]; then
+    lang=$(grep -oP 'auto-detected language: \K[a-z]{2}' "$ERR" | tail -1)
+    if [ -n "$lang" ] && ! grep -qw "$lang" <<<"$LANGS"; then
+      text=$(transcribe "$FALLBACK")
+    fi
   fi
 
   { [ -n "$text" ] && ! is_hallucination "$text"; } || fail "попробуйте ещё раз"
