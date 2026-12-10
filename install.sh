@@ -15,7 +15,7 @@ say() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 # --- 1. системные зависимости -------------------------------------------------
 say "Проверяю зависимости"
 missing=()
-for c in curl whisper-cli ydotool ydotoold pw-record wl-copy wl-paste notify-send paplay python3; do
+for c in ffmpeg curl whisper-cli ydotool ydotoold pw-record wl-copy wl-paste notify-send paplay python3; do
   command -v "$c" >/dev/null 2>&1 || missing+=("$c")
 done
 python3 - <<'PY' 2>/dev/null || missing+=("python-gobject/python-cairo")
@@ -28,9 +28,9 @@ if [ ${#missing[@]} -gt 0 ]; then
   echo "Не хватает: ${missing[*]}"
   echo
   echo "Arch/Manjaro:"
-  echo "  sudo pacman -S whisper-cpp ydotool wl-clipboard pipewire-audio libnotify libpulse \\"
+  echo "  sudo pacman -S ffmpeg whisper-cpp ydotool wl-clipboard pipewire-audio libnotify libpulse \\"
   echo "                 python-gobject python-cairo gtk3 sound-theme-freedesktop"
-  echo "Debian/Ubuntu: ydotool wl-clipboard pipewire libnotify-bin pulseaudio-utils \\"
+  echo "Debian/Ubuntu: ffmpeg ydotool wl-clipboard pipewire libnotify-bin pulseaudio-utils \\"
   echo "                 python3-gi python3-gi-cairo gir1.2-gtk-3.0 sound-theme-freedesktop"
   echo "  (whisper.cpp в репозиториях Debian/Ubuntu нет — собрать из исходников,"
   echo "   бинарь whisper-cli положить в PATH)"
