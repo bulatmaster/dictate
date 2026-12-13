@@ -2,3 +2,6 @@
 models/
 __pycache__/
 *.pyc
+
+groq.key
+.env

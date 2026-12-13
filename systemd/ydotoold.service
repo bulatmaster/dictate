@@ -3,7 +3,7 @@ Description=ydotool daemon (user)
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/ydotoold --socket-path=%t/.ydotool_socket --socket-perm=0600
+ExecStart=ydotoold --socket-path=%t/.ydotool_socket --socket-perm=0600
 Restart=always
 RestartSec=2
 

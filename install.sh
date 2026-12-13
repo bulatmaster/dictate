@@ -30,7 +30,7 @@ if [ ${#missing[@]} -gt 0 ]; then
   echo "Arch/Manjaro:"
   echo "  sudo pacman -S ffmpeg whisper-cpp ydotool wl-clipboard pipewire-audio libnotify libpulse \\"
   echo "                 python-gobject python-cairo gtk3 sound-theme-freedesktop"
-  echo "Debian/Ubuntu: ffmpeg ydotool wl-clipboard pipewire libnotify-bin pulseaudio-utils \\"
+  echo "Debian/Ubuntu: ffmpeg curl ydotool ydotoold wl-clipboard pipewire-bin libnotify-bin pulseaudio-utils \\"
   echo "                 python3-gi python3-gi-cairo gir1.2-gtk-3.0 sound-theme-freedesktop"
   echo "  (whisper.cpp в репозиториях Debian/Ubuntu нет — собрать из исходников,"
   echo "   бинарь whisper-cli положить в PATH)"
@@ -48,10 +48,18 @@ install -m 755 "$REPO/bin/dictate-history" "$BIN/dictate-history"
 if [ ! -e /etc/udev/rules.d/60-ydotool-uinput.rules ]; then
   say "Ставлю udev-правило для /dev/uinput (нужен sudo)"
   sudo install -m 644 "$REPO/udev/60-ydotool-uinput.rules" /etc/udev/rules.d/60-ydotool-uinput.rules
+fi
+if [ ! -c /dev/uinput ]; then
+  sudo modprobe uinput
+fi
+if [ ! -w /dev/uinput ]; then
   sudo udevadm control --reload
   sudo udevadm trigger --subsystem-match=misc --name-match=uinput
-else
-  say "udev-правило уже стоит"
+  sudo udevadm settle
+fi
+if [ ! -w /dev/uinput ]; then
+  echo "Нет доступа к /dev/uinput. Выйдите из графической сессии, войдите снова и повторите установку." >&2
+  exit 1
 fi
 
 # --- 4. демон ydotoold ---------------------------------------------------------
@@ -75,22 +83,6 @@ else
   say "Качаю модель (~190 МБ)"
   curl -fL --progress-bar -o "$MODEL_DIR/$MODEL_FILE.part" "$MODEL_URL"
   mv "$MODEL_DIR/$MODEL_FILE.part" "$MODEL_DIR/$MODEL_FILE"
-fi
-
-# --- 6b. ключ Groq (облачное распознавание) ----------------------------------
-# Ключ живёт в rbw; dictate читает его копию из файла, чтобы не дёргать pinentry
-# посреди диктовки. Без ключа диктовка просто работает локально.
-GROQ_KEY_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/dictate/groq.key"
-if [ -s "$GROQ_KEY_FILE" ]; then
-  say "Ключ Groq уже на месте: $GROQ_KEY_FILE"
-elif command -v rbw >/dev/null 2>&1 && key=$(rbw get groq-api-key 2>/dev/null) && [ -n "$key" ]; then
-  say "Беру ключ Groq из rbw в $GROQ_KEY_FILE"
-  mkdir -p "$(dirname "$GROQ_KEY_FILE")"
-  (umask 077; printf '%s\n' "$key" > "$GROQ_KEY_FILE")
-else
-  say "Ключа Groq нет — распознавание будет только локальным"
-  echo "  Чтобы включить облако: ключ с console.groq.com положить в rbw как groq-api-key"
-  echo "  (или в $GROQ_KEY_FILE, chmod 600) и перезапустить install.sh"
 fi
 
 # --- 7. горячие клавиши GNOME ---------------------------------------------------

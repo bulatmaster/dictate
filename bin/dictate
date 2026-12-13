@@ -28,7 +28,7 @@ BEAM="${DICTATE_BEAM:-1}"                # 1 = greedy; whisper's default 5 is ~1
 CLOUD="${DICTATE_CLOUD:-groq}"           # groq | off
 GROQ_MODEL="${DICTATE_GROQ_MODEL:-whisper-large-v3-turbo}"
 GROQ_KEY_FILE="${DICTATE_GROQ_KEY_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/dictate/groq.key}"
-GROQ_RBW_ENTRY="${DICTATE_GROQ_RBW_ENTRY:-groq-api-key}"
+GROQ_RBW_ENTRY="${DICTATE_GROQ_RBW_ENTRY:-}"
 CLOUD_TIMEOUT="${DICTATE_CLOUD_TIMEOUT:-4}"   # seconds, plus 1 s per 10 s of audio
 # Without a prompt turbo returns Russian as bare lowercase words; a punctuated
 # sample makes it punctuate and capitalise.
@@ -123,6 +123,7 @@ transcribe() { # $1 = language
 # pinentry pops up mid-dictation) rbw, cached into the key file.
 groq_key() {
   if [ -s "$GROQ_KEY_FILE" ]; then cat "$GROQ_KEY_FILE"; return; fi
+  [ -n "$GROQ_RBW_ENTRY" ] || return 1
   rbw unlocked >/dev/null 2>&1 || return 1
   local key; key=$(rbw get "$GROQ_RBW_ENTRY" 2>/dev/null) && [ -n "$key" ] || return 1
   mkdir -p "$(dirname "$GROQ_KEY_FILE")"
