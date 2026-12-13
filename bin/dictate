@@ -95,7 +95,7 @@ ui() {
   case "$state" in
     recording)  notify-send -a Dictate -u normal -t 3000 "🎙 Запись идёт" "Ctrl+Alt+D — остановить" ;;
     processing) notify-send -a Dictate -u normal -t 2000 "⏳ Распознаю…" "" ;;
-    done)       notify-send -a Dictate -u normal -t 4000 "✅ Вставлено" "$text" ;;
+    done)       notify-send -a Dictate -u normal -t 4000 "✅ Готово" "$text" ;;
     error)      notify-send -a Dictate -u critical -t 4000 "Не разобрал" "$text" ;;
   esac
 }
@@ -153,20 +153,38 @@ transcribe_cloud() { # $1 = language or auto
   printf '%s' "$out" | clean_text
 }
 
+has_audible_audio() {
+  local bytes
+  bytes=$(timeout --foreground --kill-after=1 5 ffmpeg -nostdin -v error -i "$WAV" \
+    -af 'silenceremove=start_periods=1:start_duration=0.12:start_threshold=-48dB' \
+    -f s16le - | wc -c) || return 1
+  [ "$bytes" -gt 0 ] || return 3
+}
+
 is_hallucination() {
-  local t; t=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+  local t
+  t=$(printf '%s' "${1,,}" | sed -E 's/[[:punct:]…«»]+/ /g; s/[[:space:]]+/ /g; s/^ //; s/ $//')
   case "$t" in
-    *"субтитры"*|*"редактор субтитров"*|*"dimatorzok"*|*"корректор"*\
-    |*"продолжение следует"*|*"thanks for watching"*|*"thank you for watching"*\
-    |*"subscribe"*|*"подписывайтесь"*) return 0 ;;
+"продолжение следует"|"спасибо за просмотр" \
+    |"подписывайтесь"|"подписывайтесь на канал"|"ставьте лайки и подписывайтесь на канал" \
+    |"thanks for watching"|"thank you for watching"|"subscribe"|"like and subscribe" \
+    |"субтитры"*|"редактор субтитров"*|"корректор "*|*"dimatorzok"*) return 0 ;;
   esac
-  [ "${#t}" -le 1 ] && return 0
-  return 1
+  [ "${#t}" -le 1 ]
 }
 
 # One recognition path for desktop WAV and mobile M4A (converted below).
 recognize_audio() {
-  local text lang
+  local text lang status
+  has_audible_audio || {
+    status=$?
+    if [ "$status" = 3 ]; then
+      printf '%s\n' 'В записи тишина.' >&2
+    else
+      printf '%s\n' 'Не удалось проверить аудиозапись.' >&2
+    fi
+    return "$status"
+  }
   rm -f "$ERR" "$CLOUD_ERR"
   if text=$(transcribe_cloud "$LANG_FIXED") && [ -n "$text" ]; then
     :
@@ -191,7 +209,7 @@ recognize_audio() {
   fi
   if [ -z "$text" ] || is_hallucination "$text"; then
     printf '%s\n' 'Речь в записи не распознана.' >&2
-    return 1
+    return 3
   fi
   printf '%s\n' "$text"
 }
@@ -226,13 +244,11 @@ paste_text() {
   sleep 0.2   # give both wl-copy servers time to advertise their selection
   # shellcheck disable=SC2086
   if ydotool key $PASTE_KEYS 2>/dev/null; then
-    beep complete; ui done "$text"
     sleep 0.6
     [ -n "$old" ] && printf '%s' "$old" | wl-copy
     [ -n "$old_primary" ] && printf '%s' "$old_primary" | wl-copy --primary
-  else
-    beep complete; ui done "в буфере: $text"
   fi
+  beep complete; ui done "$text"
 }
 
 stop_and_transcribe() {
@@ -244,10 +260,17 @@ stop_and_transcribe() {
   for _ in $(seq 1 40); do kill -0 "$pid" 2>/dev/null || break; sleep 0.05; done
   kill -KILL "$pid" 2>/dev/null; sleep 0.2
 
-  [ -s "$WAV" ] && [ "$(stat -c%s "$WAV")" -ge 16000 ] || fail "слишком короткая запись"
+  [ -s "$WAV" ] && [ "$(stat -c%s "$WAV")" -gt 44 ] || fail "слишком короткая запись"
 
-  local text
-  text=$(recognize_audio) || fail "не удалось распознать; запись сохранена"
+  local text status
+  text=$(recognize_audio) || {
+    status=$?
+    if [ "$status" = 3 ]; then
+      ui hide
+      return 0
+    fi
+    fail "не удалось распознать; запись сохранена"
+  }
 
   # Keep a copy on disk before pasting: the clipboard is restored a moment
   # after the paste, so a paste that landed in the wrong window (or silently
@@ -286,7 +309,7 @@ case "${1:-}" in
     if [ "$1" = paste ]; then
       paste_text "$text"
     else
-      copy_text "$text"; beep complete; ui done "в буфере: $text"
+      copy_text "$text"; beep complete; ui done "$text"
     fi ;;
   *)
     echo "usage: dictate            # toggle recording" >&2

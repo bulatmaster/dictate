@@ -33,7 +33,11 @@ class TranscribeTest(unittest.TestCase):
   if [ "$1" = -i ]; then shift; input="$1"; fi
   output="$1"; shift
 done
-cp "$input" "$output"''')
+if [ "$output" = - ]; then
+  cat "$input"
+else
+  cp "$input" "$output"
+fi''')
         self.stub('whisper-cli', '''while [ "$1" != -f ]; do shift; done
 shift; cat "$1"''')
         self.stub('curl', "echo 'Облачный текст'")
@@ -85,6 +89,25 @@ shift; cat "$1"''')
         result = self.recognize()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), 'Локальный текст')
+        self.assert_clean()
+
+    def test_silence_skips_both_recognizers(self):
+        (self.config / 'groq.key').write_text('test-only-key')
+        marker = self.root / 'recognizer-called'
+        self.stub('curl', f'touch "{marker}"; exit 1')
+        self.stub('whisper-cli', f'touch "{marker}"; exit 1')
+        self.stub('ffmpeg', 'output="${@: -1}"; if [ "$output" != - ]; then touch "$output"; fi')
+        result = self.recognize()
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertEqual(result.stdout, '')
+        self.assertIn('В записи тишина', result.stderr)
+        self.assertFalse(marker.exists())
+        self.assert_clean()
+
+    def test_boilerplate_with_punctuation_is_discarded(self):
+        result = self.recognize('«Продолжение следует…»')
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertEqual(result.stdout, '')
         self.assert_clean()
 
     def test_decode_failure_does_not_return_partial_text(self):

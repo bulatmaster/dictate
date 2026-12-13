@@ -10,6 +10,7 @@ import cairo
 import math
 import os
 import random
+import subprocess
 import sys
 
 import gi
@@ -28,11 +29,12 @@ BAR_MIN = 6
 BAR_MAX = 34
 RADIUS = H / 2
 BOTTOM_MARGIN_FRAC = 0.14
+COPY_X, COPY_Y, COPY_W, COPY_H = 219, 22, 104, 34
 
 STATES = {
     "recording":  ((1.00, 1.00, 1.00), "Слушаю…",     "Ctrl+Alt+D — закончить", None),
     "processing": ((0.94, 0.71, 0.16), "Распознаю…",  "секунду",                None),
-    "done":       ((0.29, 0.87, 0.50), "Готово",      "",                       2600),
+    "done":       ((0.29, 0.87, 0.50), "Готово",      "",                       10000),
     "error":      ((0.97, 0.44, 0.44), "Не разобрал", "попробуйте ещё раз",     2600),
 }
 
@@ -52,7 +54,8 @@ class Pill(Gtk.Window):
         if visual is not None:
             self.set_visual(visual)
 
-        # click-through: an empty input region means events fall to the window below
+        self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+        self.connect("button-press-event", self._copy_clicked)
         self.connect("realize", self._on_realize)
         self.connect("draw", self._on_draw)
 
@@ -66,14 +69,35 @@ class Pill(Gtk.Window):
         self.alpha = 0.0
         self.showing = False
         self._hide_id = None
+        self.copy_label = "Копировать"
 
         GLib.timeout_add(30, self._tick)
 
     def _on_realize(self, _w):
         win = self.get_window()
         win.set_override_redirect(True)
-        # empty input region => clicks fall through to whatever is underneath
-        win.input_shape_combine_region(cairo.Region(cairo.RectangleInt(0, 0, 0, 0)), 0, 0)
+        self._update_input_region()
+
+    def _update_input_region(self):
+        win = self.get_window()
+        if win is None:
+            return
+        if self.showing and self.state == "done" and self.sub:
+            area = cairo.RectangleInt(COPY_X, COPY_Y, COPY_W, COPY_H)
+        else:
+            area = cairo.RectangleInt(0, 0, 0, 0)
+        win.input_shape_combine_region(cairo.Region(area), 0, 0)
+
+    def _copy_clicked(self, _widget, event):
+        if event.button != 1 or not self.showing or self.state != "done" or not self.sub:
+            return False
+        try:
+            subprocess.run(["wl-copy"], input=self.sub, text=True, check=True, timeout=1)
+            self.copy_label = "Скопировано"
+        except (OSError, subprocess.SubprocessError):
+            self.copy_label = "Ошибка"
+        self.queue_draw()
+        return True
 
     def _place(self):
         display = Gdk.Display.get_default()
@@ -122,7 +146,7 @@ class Pill(Gtk.Window):
         cr.set_operator(2)  # OVER
 
         a = max(0.0, min(1.0, self.alpha))
-        scale = 0.94 + 0.06 * a
+        scale = 1.0 if self.state == "done" else 0.94 + 0.06 * a
         cr.translate(W / 2, H / 2)
         cr.scale(scale, scale)
         cr.translate(-W / 2, -H / 2)
@@ -158,7 +182,8 @@ class Pill(Gtk.Window):
         if self.sub:
             sub_layout = PangoCairo.create_layout(cr)
             sub_layout.set_font_description(Pango.FontDescription("Cantarell 10"))
-            sub_layout.set_width((W - tx - PAD) * Pango.SCALE)
+            right = COPY_X - 12 if self.state == "done" else W - PAD
+            sub_layout.set_width((right - tx) * Pango.SCALE)
             sub_layout.set_ellipsize(Pango.EllipsizeMode.END)
             sub_layout.set_text(self.sub, -1)
             _, sext = sub_layout.get_pixel_extents()
@@ -173,6 +198,16 @@ class Pill(Gtk.Window):
             cr.set_source_rgba(1, 1, 1, 0.55 * a)
             cr.move_to(tx, ty + title_h + 4)
             PangoCairo.show_layout(cr, sub_layout)
+        if self.state == "done" and self.sub:
+            self._rounded(cr, COPY_X, COPY_Y, COPY_W, COPY_H, 10)
+            cr.set_source_rgba(1, 1, 1, 0.14 * a)
+            cr.fill()
+            layout.set_font_description(Pango.FontDescription("Cantarell Bold 10"))
+            layout.set_text(self.copy_label, -1)
+            width, height = layout.get_pixel_size()
+            cr.set_source_rgba(1, 1, 1, a)
+            cr.move_to(COPY_X + (COPY_W - width) / 2, COPY_Y + (COPY_H - height) / 2)
+            PangoCairo.show_layout(cr, layout)
         return False
 
     @staticmethod
@@ -187,25 +222,28 @@ class Pill(Gtk.Window):
 
     # ---------- control ----------
     def set_state(self, state, text=""):
+        if state != "hide" and state not in STATES:
+            return
         if self._hide_id:
             GLib.source_remove(self._hide_id)
             self._hide_id = None
         if state == "hide":
             self.showing = False
+            self._update_input_region()
             return
-        cfg = STATES.get(state)
-        if not cfg:
-            return
-        self.color, self.title, default_sub, hold = cfg
+        self.color, self.title, default_sub, hold = STATES[state]
         self.state = state
         self.sub = text if text else default_sub
         self.showing = True
+        self.copy_label = "Копировать"
+        self._update_input_region()
         if hold:
             self._hide_id = GLib.timeout_add(hold, self._auto_hide)
 
     def _auto_hide(self):
         self._hide_id = None
         self.showing = False
+        self._update_input_region()
         return False
 
 
